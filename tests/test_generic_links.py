@@ -3,7 +3,6 @@ import re
 from importlib.metadata import entry_points
 from pathlib import Path
 from tempfile import TemporaryDirectory
-
 from unittest.mock import patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -33,7 +32,7 @@ def rendered(entry):
 
 
 class DocumentsStandsAloneTests(TestCase):
-    def test_documents_imports_and_names_no_other_plugin_or_live_only_code(self):
+    def test_documents_uses_pure_stock_ephios_idioms_with_no_workarounds(self):
         others = {
             plugin.value.removesuffix(".apps.PluginApp")
             for plugin in entry_points(group="ephios.plugins")
@@ -46,8 +45,12 @@ class DocumentsStandsAloneTests(TestCase):
         )
         labels = {module.rsplit(".", 1)[-1] for module in others}
         package = Path(ephios_documents.__file__).parent
+        self.assertFalse((package / "_compat.py").exists())
+        self.assertFalse((package / "static" / "documents" / "multipart_form.js").exists())
+        self.assertFalse((package / "templates" / "documents" / "attached_document_form.html").exists())
         for path in package.rglob("*.py"):
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            source = path.read_text(encoding="utf-8")
+            tree = ast.parse(source)
             imported = []
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom):
@@ -59,10 +62,13 @@ class DocumentsStandsAloneTests(TestCase):
                     [name for name in imported if name.startswith(forbidden_prefixes)],
                     [],
                 )
+                for token in ("_compat", "event_copy", "multipart_form.js"):
+                    self.assertNotIn(token, source)
         for path in package.rglob("*.html"):
             with self.subTest(path=path.name):
                 text = path.read_text(encoding="utf-8")
                 self.assertNotIn("lrkh/", text)
+                self.assertNotIn("multipart_form.js", text)
                 self.assertEqual([label for label in labels if f'"{label}:' in text], [])
 
 
@@ -92,24 +98,39 @@ class AttachmentsWithoutTheDocumentsPluginTests(TestCase):
         request.user = self.user
         request.resolver_match = None
         self.assertEqual(
-            [f for __, resp in event_forms.send(sender=None, event=self.event, request=request) for f in resp if isinstance(f, AttachedDocumentForm)],
+            [
+                f
+                for __, resp in event_forms.send(sender=None, event=self.event, request=request)
+                for f in resp
+                if isinstance(f, AttachedDocumentForm)
+            ],
             [],
         )
         self.assertEqual(
-            [item for __, resp in nav_link.send(sender=None, request=request) for item in resp if "files" in str(item["url"])],
+            [
+                item
+                for __, resp in nav_link.send(sender=None, request=request)
+                for item in resp
+                if "files" in str(item["url"])
+            ],
             [],
         )
         self.assertEqual(
-            "".join(resp for __, resp in insert_html.send(sender=HTML_EVENT_INFO, request=request, event=self.event)),
+            "".join(
+                resp
+                for __, resp in insert_html.send(
+                    sender=HTML_EVENT_INFO, request=request, event=self.event
+                )
+            ),
             "",
         )
 
     def test_direct_attachments_and_downloads_still_work_when_plugin_disabled(self):
         request = RequestFactory().post("/")
         request.user = self.user
+        document = Document.objects.upload(self.user, upload("plan.txt"))
         form = AttachedDocumentForm(
-            {},
-            {"documents-upload": upload("plan.txt")},
+            {"documents-documents": [document.pk]},
             target=self.event,
             request=request,
         )

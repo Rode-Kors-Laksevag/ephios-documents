@@ -1,18 +1,19 @@
+from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.forms import (
-    FileField,
     FileInput,
     Form,
     ModelForm,
     ModelMultipleChoiceField,
 )
 from django.template.defaultfilters import filesizeformat
+from django.urls import reverse
+from django.utils.html import format_html
 from django.utils.translation import gettext_lazy as _
 from django_select2.forms import Select2MultipleWidget
 
 from ephios.core.forms.events import BasePluginFormMixin
-from ephios_documents._compat import get_usercontent_quota
 from ephios_documents.models import MAX_FILE_SIZE, Document, DocumentLink
 
 
@@ -25,7 +26,7 @@ def validate_uploads(uploads):
             _("Files can be up to %(limit)s."),
             params={"limit": filesizeformat(MAX_FILE_SIZE)},
         )
-    _used, free = get_usercontent_quota()
+    _used, free = settings.GET_USERCONTENT_QUOTA()
     if sum(upload.size for upload in uploads) > free:
         raise ValidationError(
             _("The file is too large. There are only %(quota)s available."),
@@ -84,37 +85,32 @@ class DocumentForm(ModelForm):
 
 
 class AttachedDocumentForm(BasePluginFormMixin, Form):
-    template_name = "documents/attached_document_form.html"
-
     documents = ModelMultipleChoiceField(
         queryset=Document.objects.none(),
         required=False,
         widget=Select2MultipleWidget,
         label=_("Attached files"),
     )
-    upload = FileField(required=False, label=_("Upload a file"))
 
     def __init__(self, *args, **kwargs):
         kwargs.setdefault("prefix", "documents")
         self.target = kwargs.pop("target")
         self.request = kwargs.pop("request")
         super().__init__(*args, **kwargs)
-        carried = Document.objects.filter(links__in=self.carried_links())
+        available = Document.objects.viewable_by(self.request.user).filter(embedded=False)
+        carried = available.filter(links__in=self.carried_links())
         field = self.fields["documents"]
-        field.queryset = carried
+        field.queryset = available
         field.initial = list(carried)
-        # Files are taken off one by one; the field has no cross that clears them all.
-        field.widget.attrs["data-allow-clear"] = "false"
-
-    @classmethod
-    def bound(cls, request, target):
-        """The form for this record, bound to what the request posted."""
-        return cls(request.POST or None, request.FILES or None, request=request, target=target)
-
-    def clean_upload(self):
-        upload = self.cleaned_data.get("upload")
-        validate_uploads([upload])
-        return upload
+        if self.request.user.has_perm("documents.add_document"):
+            field.help_text = format_html(
+                _(
+                    'Select uploaded files to attach, or <a href="{url}">upload a new file</a>.'
+                ),
+                url=reverse("documents:document_create"),
+            )
+        else:
+            field.help_text = _("Select uploaded files to attach.")
 
     def links(self):
         if not (self.target and self.target.pk):
@@ -126,16 +122,24 @@ class AttachedDocumentForm(BasePluginFormMixin, Form):
         return self.links().exclude(document__embedded=True)
 
     def save(self):
+        if not (self.target and self.target.pk):
+            return
+        selected = list(self.cleaned_data["documents"])
+        selected_ids = {document.pk for document in selected}
         with transaction.atomic():
-            for link in self.carried_links().exclude(document__in=self.cleaned_data["documents"]):
+            carried_links = self.carried_links().filter(
+                document__in=self.fields["documents"].queryset
+            )
+            existing_ids = set(carried_links.values_list("document_id", flat=True))
+            for link in carried_links.exclude(document_id__in=selected_ids):
                 link.remove(self.request.user)
-                link.document.delete_if_unused()
-            if upload := self.cleaned_data.get("upload"):
-                Document.objects.upload(self.request.user, upload, target=self.target)
+            for document in selected:
+                if document.pk not in existing_ids:
+                    document.attach_to(self.request.user, self.target)
 
     @property
     def heading(self):
         return _("Attach files")
 
     def is_function_active(self):
-        return self.links().exists()
+        return self.carried_links().exists()

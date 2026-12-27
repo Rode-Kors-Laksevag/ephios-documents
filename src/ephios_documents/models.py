@@ -25,7 +25,6 @@ from ephios.modellogging.log import (
     update_log,
 )
 from ephios.modellogging.recorders import InstanceActionType, M2MLogRecorder
-from ephios_documents._compat import foreign_key, indexes
 
 MAX_FILE_SIZE = 30 * 1024 * 1024
 
@@ -131,7 +130,14 @@ class Document(models.Model):
     content_type = models.CharField(max_length=255, default="application/octet-stream")
     # A picture a page shows in itself, rather than a file a record carries.
     embedded = models.BooleanField(default=False, verbose_name=_("Embedded"))
-    uploader = foreign_key(settings.AUTH_USER_MODEL, models.SET_NULL, "uploaded_documents")
+    uploader = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        related_name="uploaded_documents",
+        null=True,
+        blank=True,
+        db_index=False,
+    )
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -142,7 +148,9 @@ class Document(models.Model):
         constraints = [
             models.UniqueConstraint(fields=["file"], name="unique_document_storage_path"),
         ]
-        indexes = indexes("document", "uploader")
+        indexes = [
+            models.Index(fields=["uploader"], name="document_uploader_idx"),
+        ]
 
     def __str__(self):
         return str(self.title)

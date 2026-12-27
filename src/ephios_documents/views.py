@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.core.exceptions import ValidationError
 from django.http import FileResponse, HttpResponseRedirect
@@ -5,7 +6,6 @@ from django.urls import reverse_lazy
 from django.views.generic import DeleteView, DetailView, ListView, UpdateView
 
 from ephios.extra.mixins import CustomPermissionRequiredMixin
-from ephios_documents._compat import get_usercontent_quota
 from ephios_documents.forms import DocumentForm
 from ephios_documents.models import Document
 
@@ -39,7 +39,7 @@ class DocumentListView(CustomPermissionRequiredMixin, ListView):
         return Document.objects.viewable_by(self.request.user).filter(embedded=False)
 
     def get_context_data(self, **kwargs):
-        used, free = get_usercontent_quota()
+        used, free = settings.GET_USERCONTENT_QUOTA()
         return super().get_context_data(quota_used=used, quota_free=free, **kwargs)
 
 

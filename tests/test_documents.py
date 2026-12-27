@@ -22,10 +22,8 @@ from ephios.core.signals import (
     shift_copy,
     shift_forms,
 )
-from ephios_documents._compat import get_usercontent_quota
 from ephios_documents.forms import AttachedDocumentForm, DocumentForm, validate_uploads
 from ephios_documents.models import MAX_FILE_SIZE, Document, DocumentLink
-from ephios_documents.signals import copy_event_documents
 from tests.conftest import enable_plugins
 
 
@@ -216,55 +214,199 @@ class EventDocumentIntegrationTests(TestCase):
         self.assertTrue(self.user.has_perm("core.change_event", self.event))
         self.assertFalse(self.other.has_perm("core.change_event", self.event))
 
-    def test_shift_upload_follows_event_visibility_and_unlink_drops_the_file(self):
+    def test_shift_attachment_follows_event_visibility_and_detach_keeps_library_file(self):
         shift = self.create_shift()
+        assign_perm("documents.add_document", self.user)
+        user = UserProfile.objects.get(pk=self.user.pk)
         with TemporaryDirectory() as directory, override_settings(MEDIA_ROOT=directory):
+            document = Document.objects.upload(
+                user, SimpleUploadedFile("briefing.txt", b"briefing")
+            )
             form = AttachedDocumentForm(
-                {},
-                {"documents-upload": SimpleUploadedFile("briefing.txt", b"briefing")},
+                {"documents-documents": [document.pk]},
                 target=shift,
-                request=SimpleNamespace(user=self.user),
+                request=SimpleNamespace(user=user),
             )
             self.assertTrue(form.is_valid(), form.errors)
             form.save()
             link = DocumentLink.objects.attached_to(shift).get()
-            document = link.document
+            self.assertEqual(link.document, document)
             self.assertEqual(link.target, shift)
-            self.assertTrue(Document.objects.viewable_by(self.user).filter(pk=document.pk).exists())
+            self.assertTrue(Document.objects.viewable_by(user).filter(pk=document.pk).exists())
             self.assertFalse(
                 Document.objects.viewable_by(self.other).filter(pk=document.pk).exists()
             )
-            clear = AttachedDocumentForm({}, target=shift, request=SimpleNamespace(user=self.user))
+            # Detaching via AttachedDocumentForm removes only the link and keeps the document in
+            # the library, matching stock ephios.plugins.files behavior.
+            clear = AttachedDocumentForm({}, target=shift, request=SimpleNamespace(user=user))
             self.assertTrue(clear.is_valid(), clear.errors)
-            with self.captureOnCommitCallbacks(execute=True):
-                clear.save()
+            clear.save()
             self.assertFalse(DocumentLink.objects.filter(pk=link.pk).exists())
+            self.assertTrue(Document.objects.filter(pk=document.pk).exists())
+            self.assertTrue(document.file.storage.exists(document.file.name))
+
+            # Explicit orphan deletion removes both DB row and stored file on commit.
+            with self.captureOnCommitCallbacks(execute=True):
+                document.delete_orphan(user)
             self.assertFalse(Document.objects.filter(pk=document.pk).exists())
             self.assertFalse(document.file.storage.exists(document.file.name))
 
-    def test_a_form_offers_only_the_files_its_own_record_carries(self):
+    def test_attached_document_form_offers_viewable_files_and_upload_help_link(self):
         shift = self.create_shift()
-        with TemporaryDirectory() as directory, override_settings(MEDIA_ROOT=directory):
-            elsewhere = Document.objects.upload(
+        secret_event = Event.all_objects.create(
+            title="Secret exercise", location="Hidden", type=self.event.type
+        )
+        assign_perm("core.change_event", self.other, secret_event)
+        assign_perm("core.view_event", self.other, secret_event)
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(MEDIA_ROOT=directory),
+            translation.override("en"),
+        ):
+            event_doc = Document.objects.upload(
                 self.user, SimpleUploadedFile("event.txt", b"event"), target=self.event
             )
-            carried = Document.objects.upload(
+            shift_doc = Document.objects.upload(
                 self.user, SimpleUploadedFile("shift.txt", b"shift"), target=shift
             )
-            form = AttachedDocumentForm({}, target=shift, request=SimpleNamespace(user=self.user))
-            self.assertEqual(list(form.fields["documents"].queryset), [carried])
+            own_orphan = Document.objects.store_orphan(
+                self.user, SimpleUploadedFile("orphan.txt", b"orphan")
+            )
+            Document.objects.store_orphan(
+                self.user, SimpleUploadedFile("inline.png", b"img"), embedded=True
+            )
+            secret_doc = Document.objects.upload(
+                self.other, SimpleUploadedFile("secret.txt", b"secret"), target=secret_event
+            )
+            other_orphan = Document.objects.store_orphan(
+                self.other, SimpleUploadedFile("other-orphan.txt", b"other")
+            )
+
+            form = AttachedDocumentForm(None, target=shift, request=SimpleNamespace(user=self.user))
+            self.assertEqual(form.template_name, "core/fragments/plugin_form.html")
+            self.assertCountEqual(
+                form.fields["documents"].queryset, [event_doc, shift_doc, own_orphan]
+            )
+            self.assertEqual(form.fields["documents"].initial, [shift_doc])
+            self.assertTrue(form.is_function_active())
+            self.assertNotIn(
+                reverse("documents:document_create"), str(form.fields["documents"].help_text)
+            )
+
+            # Users with documents.add_document see a direct link to /files/create/ in help_text.
+            assign_perm("documents.add_document", self.user)
+            user_with_add = UserProfile.objects.get(pk=self.user.pk)
+            form_with_link = AttachedDocumentForm(
+                None, target=shift, request=SimpleNamespace(user=user_with_add)
+            )
+            self.assertIn(
+                f'href="{reverse("documents:document_create")}"',
+                str(form_with_link.fields["documents"].help_text),
+            )
+
+            # Unviewable documents are rejected by the form queryset.
+            for forbidden in (secret_doc, other_orphan):
+                invalid = AttachedDocumentForm(
+                    {"documents-documents": [forbidden.pk]},
+                    target=shift,
+                    request=SimpleNamespace(user=user_with_add),
+                )
+                self.assertFalse(invalid.is_valid())
+                self.assertFalse(
+                    DocumentLink.objects.attached_to(shift).filter(document=forbidden).exists()
+                )
+
+    @override_settings(SECURE_SSL_REDIRECT=False, ALLOWED_HOSTS=["testserver"])
+    def test_event_and_shift_update_views_attach_and_detach_with_stock_templates(self):
+        shift = self.create_shift()
+        self.event.activate()
+        assign_perm("documents.add_document", self.user)
+        self.client.force_login(self.user)
+        with (
+            TemporaryDirectory() as directory,
+            override_settings(MEDIA_ROOT=directory),
+            translation.override("en"),
+        ):
+            # Upload via /files/create/ (multipart form)
+            upload_resp = self.client.post(
+                reverse("documents:document_create"),
+                {
+                    "title": "Operations plan",
+                    "file": SimpleUploadedFile("ops-plan.pdf", b"%PDF-1.4 ops"),
+                },
+            )
+            self.assertRedirects(upload_resp, reverse("documents:document_list"))
+            document = Document.objects.get(title="Operations plan")
+
+            # Event edit page renders stock plugin_form with help link and no multipart_form.js
+            event_edit_url = reverse("core:event_edit", args=[self.event.pk])
+            get_resp = self.client.get(event_edit_url)
+            self.assertEqual(get_resp.status_code, 200)
+            html = get_resp.content.decode()
+            self.assertIn(reverse("documents:document_create"), html)
+            self.assertNotIn("multipart_form.js", html)
+
+            # Attach document on EventUpdateView via standard POST
+            post_resp = self.client.post(
+                event_edit_url,
+                {
+                    "title": self.event.title,
+                    "type": self.event.type_id,
+                    "description": "",
+                    "location": self.event.location,
+                    "responsible_users": [self.user.pk],
+                    "documents-documents": [document.pk],
+                },
+            )
+            self.assertEqual(post_resp.status_code, 302)
             self.assertTrue(
-                Document.objects.viewable_by(self.user).filter(pk=elsewhere.pk).exists()
+                DocumentLink.objects.attached_to(self.event).filter(document=document).exists()
             )
-            naming_it = AttachedDocumentForm(
-                {"documents-documents": [elsewhere.pk]},
-                target=shift,
-                request=SimpleNamespace(user=self.user),
+
+            # Attach document on ShiftUpdateView via standard POST
+            shift_edit_url = reverse("core:shift_edit", args=[shift.pk])
+            shift_get = self.client.get(shift_edit_url)
+            self.assertEqual(shift_get.status_code, 200)
+            self.assertNotIn("multipart_form.js", shift_get.content.decode())
+            local_meeting = timezone.localtime(shift.meeting_time)
+            local_start = timezone.localtime(shift.start_time)
+            local_end = timezone.localtime(shift.end_time)
+            shift_post = self.client.post(
+                shift_edit_url,
+                {
+                    "date": local_meeting.strftime("%Y-%m-%d"),
+                    "meeting_time": local_meeting.strftime("%H:%M"),
+                    "start_time": local_start.strftime("%H:%M"),
+                    "end_time": local_end.strftime("%H:%M"),
+                    "signup_flow_slug": shift.signup_flow_slug,
+                    "structure_slug": shift.structure_slug,
+                    "documents-documents": [document.pk],
+                },
             )
-            self.assertFalse(naming_it.is_valid())
+            self.assertEqual(shift_post.status_code, 302)
+            self.assertTrue(
+                DocumentLink.objects.attached_to(shift).filter(document=document).exists()
+            )
+
+            # Detach document from event while keeping link on shift and keeping file on disk
+            detach_resp = self.client.post(
+                event_edit_url,
+                {
+                    "title": self.event.title,
+                    "type": self.event.type_id,
+                    "description": "",
+                    "location": self.event.location,
+                    "responsible_users": [self.user.pk],
+                },
+            )
+            self.assertEqual(detach_resp.status_code, 302)
             self.assertFalse(
-                DocumentLink.objects.attached_to(shift).filter(document=elsewhere).exists()
+                DocumentLink.objects.attached_to(self.event).filter(document=document).exists()
             )
+            self.assertTrue(
+                DocumentLink.objects.attached_to(shift).filter(document=document).exists()
+            )
+            self.assertTrue(document.file.storage.exists(document.file.name))
 
     @override_settings(SECURE_SSL_REDIRECT=False, ALLOWED_HOSTS=["testserver"])
     def test_download_and_metadata_follow_targets_and_shared_unlink_keeps_file(self):
@@ -385,21 +527,15 @@ class EventDocumentIntegrationTests(TestCase):
             self.assertTrue(Document.objects.filter(pk=carried.pk).exists())
             self.assertTrue(carried.file.storage.exists(carried.file.name))
 
-    def test_upload_size_quota_and_fallback(self):
+    def test_upload_size_and_quota_validation(self):
         oversized = SimpleNamespace(size=MAX_FILE_SIZE + 1)
         with self.assertRaises(ValidationError):
             validate_uploads([oversized])
 
         with override_settings(GET_USERCONTENT_QUOTA=lambda: (0, 5)):
+            validate_uploads([SimpleUploadedFile("fits.txt", b"12345")])
             with self.assertRaises(ValidationError):
                 validate_uploads([SimpleUploadedFile("too-big.txt", b"123456")])
-
-        with TemporaryDirectory() as directory, override_settings(
-            MEDIA_ROOT=directory, GET_USERCONTENT_QUOTA=None
-        ):
-            used, free = get_usercontent_quota()
-            self.assertEqual(used, 0)
-            self.assertGreater(free, 0)
 
     def test_shift_copy_shares_links_and_delete_unlinks(self):
         shift = self.create_shift()
@@ -409,12 +545,16 @@ class EventDocumentIntegrationTests(TestCase):
                 self.user, SimpleUploadedFile("plan.txt", b"plan"), target=shift
             )
             shift_copy.send(sender=None, shift=shift, copies=[copy_shift])
-            self.assertTrue(DocumentLink.objects.attached_to(copy_shift).filter(document=doc).exists())
+            self.assertTrue(
+                DocumentLink.objects.attached_to(copy_shift).filter(document=doc).exists()
+            )
 
             # Deleting the original shift drops its link while keeping the document for the copy.
             shift.delete()
             self.assertFalse(DocumentLink.objects.attached_to(shift).exists())
-            self.assertTrue(DocumentLink.objects.attached_to(copy_shift).filter(document=doc).exists())
+            self.assertTrue(
+                DocumentLink.objects.attached_to(copy_shift).filter(document=doc).exists()
+            )
 
             # Deleting the event unlinks event attachments too.
             event_doc = Document.objects.upload(
@@ -426,7 +566,7 @@ class EventDocumentIntegrationTests(TestCase):
             self.event.delete()
             self.assertFalse(DocumentLink.objects.attached_to(self.event).exists())
 
-    def test_signals_nav_html_forms_permissions_and_copy_event_documents(self):
+    def test_signals_nav_html_forms_and_permissions(self):
         shift = self.create_shift()
         factory = RequestFactory()
         request = factory.get("/")
@@ -435,12 +575,16 @@ class EventDocumentIntegrationTests(TestCase):
 
         # nav_link hidden without document perms, visible with any document perm
         links = [item for __, resp in nav_link.send(sender=None, request=request) for item in resp]
-        self.assertFalse(any(str(item["url"]) == reverse("documents:document_list") for item in links))
+        self.assertFalse(
+            any(str(item["url"]) == reverse("documents:document_list") for item in links)
+        )
 
         assign_perm("documents.add_document", self.user)
         request.user = UserProfile.objects.get(pk=self.user.pk)
         links = [item for __, resp in nav_link.send(sender=None, request=request) for item in resp]
-        self.assertTrue(any(str(item["url"]) == reverse("documents:document_list") for item in links))
+        self.assertTrue(
+            any(str(item["url"]) == reverse("documents:document_list") for item in links)
+        )
 
         # register_group_permission_fields returns document_change
         perm_fields = {
@@ -459,12 +603,20 @@ class EventDocumentIntegrationTests(TestCase):
         )
 
         # event_forms and shift_forms return AttachedDocumentForm
-        ev_forms = [f for __, resp in event_forms.send(sender=None, event=self.event, request=request) for f in resp]
+        ev_forms = [
+            f
+            for __, resp in event_forms.send(sender=None, event=self.event, request=request)
+            for f in resp
+        ]
         self.assertTrue(any(isinstance(f, AttachedDocumentForm) for f in ev_forms))
-        sh_forms = [f for __, resp in shift_forms.send(sender=None, shift=shift, request=request) for f in resp]
+        sh_forms = [
+            f
+            for __, resp in shift_forms.send(sender=None, shift=shift, request=request)
+            for f in resp
+        ]
         self.assertTrue(any(isinstance(f, AttachedDocumentForm) for f in sh_forms))
 
-        # insert_html for event and shift info + copy_event_documents helper
+        # insert_html for event and shift info
         with TemporaryDirectory() as directory, override_settings(MEDIA_ROOT=directory):
             event_doc = Document.objects.upload(
                 self.user, SimpleUploadedFile("ev_info.txt", b"info"), target=self.event
@@ -487,14 +639,3 @@ class EventDocumentIntegrationTests(TestCase):
                 )
             )
             self.assertIn(shift_doc.get_absolute_url(), sh_html)
-
-            copied_event = Event.all_objects.create(
-                title="Copied exercise", location="Station", type=self.event.type
-            )
-            assign_perm("core.change_event", self.user, copied_event)
-            copy_event_documents(
-                sender=None, event=self.event, copy=copied_event, request=request
-            )
-            self.assertTrue(
-                DocumentLink.objects.attached_to(copied_event).filter(document=event_doc).exists()
-            )

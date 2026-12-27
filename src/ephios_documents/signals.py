@@ -5,7 +5,6 @@ from django.template.loader import render_to_string
 from django.urls import reverse_lazy
 from django.utils.translation import gettext_lazy as _
 
-from ephios.core import signals as core_signals
 from ephios.core.models import Event, Shift
 from ephios.core.signals import (
     HTML_EVENT_INFO,
@@ -46,7 +45,7 @@ def add_nav_link(sender, request, **kwargs):
 @receiver(event_forms, dispatch_uid="ephios_documents.signals.documents_event_forms")
 @receiver(shift_forms, dispatch_uid="ephios_documents.signals.documents_shift_forms")
 def documents_forms(sender, request, event=None, shift=None, **kwargs):
-    return [AttachedDocumentForm.bound(request, event or shift)]
+    return [AttachedDocumentForm(request.POST or None, target=event or shift, request=request)]
 
 
 @receiver(
@@ -83,19 +82,6 @@ def group_permission_fields(sender, **kwargs):
             ),
         ),
     ]
-
-
-def copy_event_documents(sender, event, copy, request, **kwargs):
-    for document in Document.objects.viewable_by(request.user).attached_to(event):
-        document.attach_to(request.user, copy)
-
-
-event_copy = getattr(core_signals, "event_copy", None)
-if event_copy is not None:
-    event_copy.connect(
-        copy_event_documents,
-        dispatch_uid="ephios_documents.signals.event_copy",
-    )
 
 
 @receiver(shift_copy, dispatch_uid="ephios_documents.signals.shift_copy")
