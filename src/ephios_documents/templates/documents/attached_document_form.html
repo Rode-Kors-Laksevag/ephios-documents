@@ -1,0 +1,7 @@
+{% extends "core/fragments/plugin_form.html" %}
+{% load static %}
+
+{% block card-body %}
+    {{ block.super }}
+    <script src="{% static 'documents/multipart_form.js' %}" defer></script>
+{% endblock %}

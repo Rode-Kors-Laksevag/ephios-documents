@@ -1,0 +1,5 @@
+<div class="attached-documents {{ margin|default:'mb-3' }}">
+    {% for document in documents %}
+        <a href="{{ document.get_absolute_url }}"><span class="badge bg-light text-dark"><i class="fas fa-file"></i> {{ document.filename }}</span></a>
+    {% endfor %}
+</div>

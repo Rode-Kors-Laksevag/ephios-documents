@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% load crispy_forms_filters %}
+{% load i18n %}
+
+{% block title %}
+    {% if document %}
+        {% translate "Edit file" %}
+    {% else %}
+        {% translate "Upload new file" %}
+    {% endif %}
+{% endblock %}
+
+{% block content %}
+    <div class="page-header">
+        {% if document %}
+            <h2>{% translate "Edit file" %}</h2>
+        {% else %}
+            <h2>{% translate "Upload new file" %}</h2>
+        {% endif %}
+    </div>
+
+    <form method="post" enctype="multipart/form-data">
+        {% csrf_token %}
+        {{ form|crispy }}
+        <a role="button" class="btn btn-secondary" href="{% url "documents:document_list" %}">{% translate "Back" %}</a>
+        <input type="submit" class="btn btn-primary float-end" value="{% translate "Save" %}">
+    </form>
+{% endblock %}

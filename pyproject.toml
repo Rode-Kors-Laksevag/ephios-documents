@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ephios-documents"
+version = "0.1.0"
+description = "Generic file attachment and document management plugin for ephios."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+    { name = "Laksevåg Røde Kors" },
+]
+dependencies = [
+    "ephios>=0.27.1",
+]
+
+[project.entry-points."ephios.plugins"]
+ephios_documents = "ephios_documents.apps.PluginApp"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ephios_documents"]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "ephios.settings"
+testpaths = ["tests"]
+pythonpath = ["src"]
