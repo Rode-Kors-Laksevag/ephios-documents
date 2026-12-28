@@ -34,7 +34,7 @@ def add_nav_link(sender, request, **kwargs):
         return []
     return [
         {
-            "label": _("Documents"),
+            "label": _("Files"),
             "url": reverse_lazy("documents:document_list"),
             "active": request.resolver_match and request.resolver_match.app_name == "documents",
             "group": _("Management"),

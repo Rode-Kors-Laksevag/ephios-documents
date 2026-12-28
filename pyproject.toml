@@ -13,7 +13,7 @@ authors = [
     { name = "Laksevåg Røde Kors" },
 ]
 dependencies = [
-    "ephios>=0.27.1",
+    "ephios>=0.27",
 ]
 
 [project.entry-points."ephios.plugins"]
